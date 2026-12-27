@@ -1,0 +1,293 @@
+name: Migrate Nova Store APKs to GitHub
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Choose mode (Run copy_only FIRST!)"
+        required: true
+        default: "copy_only"
+        type: choice
+        options:
+          - copy_only
+          - cleanup_migrated_duplicates
+
+permissions:
+  contents: write
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Safe APK Migration / Cleanup
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RUN_MODE: ${{ inputs.mode }}
+        run: |
+          node - <<'EOF'
+          const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+          const SB_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+          const GH_TOKEN = process.env.GITHUB_TOKEN;
+          const REPO = process.env.GITHUB_REPOSITORY;
+          const MODE = process.env.RUN_MODE || 'copy_only';
+          const TAG = 'apks-migrated-v1';
+
+          if (!SB_URL || !SB_KEY || !GH_TOKEN || !REPO) {
+            console.error('❌ Missing required secrets (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).');
+            process.exit(1);
+          }
+
+          const sbHeaders = {
+            apikey: SB_KEY,
+            'Content-Type': 'application/json',
+          };
+          if (SB_KEY.startsWith('eyJ')) {
+            sbHeaders.Authorization = `Bearer ${SB_KEY}`;
+          }
+
+          const ghHeaders = {
+            Authorization: `Bearer ${GH_TOKEN}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'NovaStore-Migrator',
+            'X-GitHub-Api-Version': '2022-11-28',
+          };
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          async function fetchAllApps() {
+            const apps = [];
+            let from = 0;
+            const pageSize = 500;
+            while (true) {
+              const res = await fetch(`${SB_URL}/rest/v1/apps?select=*`, {
+                headers: { ...sbHeaders, Range: `${from}-${from + pageSize - 1}` },
+              });
+              if (!res.ok) throw new Error(`Failed to fetch apps: ${res.status} ${await res.text()}`);
+              const batch = await res.json();
+              apps.push(...batch);
+              if (batch.length < pageSize) break;
+              from += pageSize;
+            }
+            return apps;
+          }
+
+          function findApkColumn(app) {
+            const candidates = ['apk_url', 'download_url', 'file_url', 'apk_link'];
+            for (const col of candidates) {
+              if (typeof app[col] === 'string' && app[col].includes('.supabase.co/storage/')) {
+                return col;
+              }
+            }
+            return null;
+          }
+
+          async function getOrCreateRelease() {
+            let res = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${TAG}`, {
+              headers: ghHeaders,
+            });
+            if (res.status === 404) {
+              res = await fetch(`https://api.github.com/repos/${REPO}/releases`, {
+                method: 'POST',
+                headers: { ...ghHeaders, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  tag_name: TAG,
+                  name: 'Nova Store Migrated APKs',
+                  body: 'Automated zero-loss APK migration from Supabase Storage.',
+                  draft: false,
+                  prerelease: false,
+                }),
+              });
+            }
+            if (!res.ok) throw new Error(`Release error: ${res.status} ${await res.text()}`);
+            return res.json();
+          }
+
+          async function getExistingAssetsMap(releaseId) {
+            const map = new Map();
+            let page = 1;
+            while (true) {
+              const res = await fetch(
+                `https://api.github.com/repos/${REPO}/releases/${releaseId}/assets?per_page=100&page=${page}`,
+                { headers: ghHeaders }
+              );
+              if (!res.ok) throw new Error(`Asset list error: ${res.status}`);
+              const list = await res.json();
+              for (const a of list) map.set(a.name, a.browser_download_url);
+              if (list.length < 100) break;
+              page++;
+            }
+            return map;
+          }
+
+          async function runCopyOnly() {
+            console.log('🚀 Starting Phase 1 (copy_only) — ZERO files will be deleted.');
+            const apps = await fetchAllApps();
+            console.log(`📦 Total apps found in database: ${apps.length}`);
+
+            const release = await getOrCreateRelease();
+            const existingAssets = await getExistingAssetsMap(release.id);
+
+            let migrated = 0;
+            let skipped = 0;
+            let failed = 0;
+
+            for (let i = 0; i < apps.length; i++) {
+              const app = apps[i];
+              const col = findApkColumn(app);
+              const label = `[${i + 1}/${apps.length}] ${app.name || app.id}`;
+
+              if (!col) {
+                skipped++;
+                continue;
+              }
+
+              const oldUrl = app[col];
+              try {
+                const rawPath = oldUrl.split('?')[0];
+                const rawName = decodeURIComponent(rawPath.split('/').pop() || 'app.apk');
+                let safeBase = rawName.replace(/[^a-zA-Z0-9._-]/g, '_');
+                if (!safeBase.toLowerCase().endsWith('.apk')) safeBase += '.apk';
+                const assetName = `app-${String(app.id).slice(0, 8)}-${safeBase}`.slice(0, 120);
+
+                let githubUrl = existingAssets.get(assetName);
+
+                if (!githubUrl) {
+                  let dlRes = await fetch(oldUrl);
+                  if (!dlRes.ok) dlRes = await fetch(oldUrl, { headers: sbHeaders });
+                  if (!dlRes.ok) throw new Error(`Download failed (${dlRes.status})`);
+
+                  const buf = Buffer.from(await dlRes.arrayBuffer());
+                  if (buf.length < 1000) throw new Error(`File too small (${buf.length} bytes)`);
+
+                  const upRes = await fetch(
+                    `https://uploads.github.com/repos/${REPO}/releases/${release.id}/assets?name=${encodeURIComponent(assetName)}`,
+                    {
+                      method: 'POST',
+                      headers: {
+                        ...ghHeaders,
+                        'Content-Type': 'application/vnd.android.package-archive',
+                        'Content-Length': String(buf.length),
+                      },
+                      body: buf,
+                    }
+                  );
+                  if (!upRes.ok) throw new Error(`GitHub upload failed (${upRes.status}): ${await upRes.text()}`);
+                  const asset = await upRes.json();
+                  githubUrl = asset.browser_download_url;
+                  existingAssets.set(assetName, githubUrl);
+                  await sleep(1000);
+                }
+
+                // Verify GitHub URL is live before touching database
+                const verifyRes = await fetch(githubUrl, { method: 'HEAD', redirect: 'follow' });
+                if (!verifyRes.ok) throw new Error(`GitHub URL verification failed (${verifyRes.status})`);
+
+                // Update ONLY this app's apk_url in Supabase
+                const patchRes = await fetch(
+                  `${SB_URL}/rest/v1/apps?id=eq.${encodeURIComponent(app.id)}`,
+                  {
+                    method: 'PATCH',
+                    headers: { ...sbHeaders, Prefer: 'return=minimal' },
+                    body: JSON.stringify({ [col]: githubUrl }),
+                  }
+                );
+                if (!patchRes.ok) throw new Error(`DB update failed (${patchRes.status}): ${await patchRes.text()}`);
+
+                migrated++;
+                console.log(`✅ ${label} -> Migrated & Verified`);
+              } catch (err) {
+                failed++;
+                console.error(`❌ ${label} -> ${err.message}`);
+              }
+            }
+
+            console.log('\n========== PHASE 1 SUMMARY ==========');
+            console.log(`✅ Migrated & Switched to GitHub: ${migrated}`);
+            console.log(`⏭️ Already on GitHub / Skipped: ${skipped}`);
+            console.log(`❌ Failed: ${failed}`);
+            if (failed > 0) process.exitCode = 1;
+          }
+
+          async function listBucketRecursive(bucket, prefix = '') {
+            const files = [];
+            let offset = 0;
+            while (true) {
+              const res = await fetch(`${SB_URL}/storage/v1/object/list/${bucket}`, {
+                method: 'POST',
+                headers: sbHeaders,
+                body: JSON.stringify({ prefix, limit: 1000, offset }),
+              });
+              if (!res.ok) throw new Error(`List bucket failed: ${res.status} ${await res.text()}`);
+              const items = await res.json();
+              for (const item of items) {
+                const fullPath = prefix ? `${prefix}/${item.name}` : item.name;
+                if (item.id === null) {
+                  files.push(...(await listBucketRecursive(bucket, fullPath)));
+                } else if (item.name !== '.emptyFolderPlaceholder') {
+                  files.push(fullPath);
+                }
+              }
+              if (items.length < 1000) break;
+              offset += 1000;
+            }
+            return files;
+          }
+
+          async function runCleanup() {
+            console.log('🧹 Starting Phase 2 (cleanup_migrated_duplicates) on bucket: app-apks');
+            const apps = await fetchAllApps();
+            const stillReferenced = new Set();
+
+            for (const app of apps) {
+              const raw = JSON.stringify(app);
+              if (raw.includes('/app-apks/')) {
+                stillReferenced.add(raw);
+              }
+            }
+
+            const allFiles = await listBucketRecursive('app-apks');
+            console.log(`📂 Total files currently in Supabase app-apks: ${allFiles.length}`);
+
+            const toDelete = [];
+            let protectedCount = 0;
+
+            for (const filePath of allFiles) {
+              const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+              let isUsed = false;
+              for (const rowJson of stillReferenced) {
+                if (rowJson.includes(filePath) || rowJson.includes(encodedPath)) {
+                  isUsed = true;
+                  break;
+                }
+              }
+              if (isUsed) {
+                protectedCount++;
+              } else {
+                toDelete.push(filePath);
+              }
+            }
+
+            console.log(`🛡️ Protected (still linked in DB, NOT deleted): ${protectedCount}`);
+            console.log(`🗑️ Safe duplicates/orphans ready to remove: ${toDelete.length}`);
+
+            for (let i = 0; i < toDelete.length; i += 50) {
+              const batch = toDelete.slice(i, i + 50);
+              const res = await fetch(`${SB_URL}/storage/v1/object/app-apks`, {
+                method: 'DELETE',
+                headers: sbHeaders,
+                body: JSON.stringify({ prefixes: batch }),
+              });
+              if (!res.ok) throw new Error(`Delete batch failed: ${res.status} ${await res.text()}`);
+              console.log(`✅ Freed ${Math.min(i + 50, toDelete.length)}/${toDelete.length} old Supabase files`);
+            }
+            console.log('🎉 Cleanup finished! Icons and screenshots in app-media were untouched.');
+          }
+
+          (MODE === 'cleanup_migrated_duplicates' ? runCleanup() : runCopyOnly()).catch((err) => {
+            console.error('Fatal error:', err);
+            process.exit(1);
+          });
+          EOF
